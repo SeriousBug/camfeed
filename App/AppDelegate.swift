@@ -24,9 +24,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 		statusItem.button?.image = NSImage(systemSymbolName: "video.fill", accessibilityDescription: "Camfeed")
 		statusItem.button?.image?.isTemplate = true
-		let menu = NSMenu()
-		menu.delegate = self
-		statusItem.menu = menu
+		statusItem.button?.target = self
+		statusItem.button?.action = #selector(statusItemClicked(_:))
+		statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
 
 		capture.onStateChange = { [weak self] in
 			self?.updateStatusIcon()
@@ -35,8 +35,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		installer.onStateChange = { [weak self] in
 			self?.updateStatusIcon()
 		}
-		watcher.onChange = { [weak self] _ in
-			self?.syncCaptureToViewers()
+		watcher.onChange = { [weak self] active in
+			guard let self else { return }
+			if active {
+				capture.allowRetry()
+			}
+			syncCaptureToViewers()
 		}
 		watcher.onDeviceListChange = { [weak self] in
 			self?.pollCameras()
@@ -145,6 +149,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 	// MARK: - Menu
 
+	@objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+		let menu = NSMenu()
+		if NSApp.currentEvent?.type == .rightMouseUp {
+			add(to: menu, "Restart Camfeed", #selector(restartEverything))
+			menu.addItem(.separator())
+			add(to: menu, "Show Log", #selector(showLog))
+			let quit = menu.addItem(withTitle: "Quit Camfeed", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+			quit.target = NSApp
+		} else {
+			menu.delegate = self
+		}
+		menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+	}
+
+	private func add(to menu: NSMenu, _ title: String, _ action: Selector) {
+		let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+		item.target = self
+	}
+
+	/// Everything the app holds can go stale: the capture session, the extension's device and the
+	/// listeners on it. This drops all of it and starts again, without quitting.
+	@objc private func restartEverything() {
+		stopWorkItem?.cancel()
+		stopWorkItem = nil
+		activationRetries = 0
+		nextActivationRetry = .distantPast
+		camfeedLog("app: restarting everything")
+		watcher.restart()
+		installer.install()
+		capture.restart { [weak self] in
+			self?.pollCameras()
+		}
+	}
+
 	func menuNeedsUpdate(_ menu: NSMenu) {
 		menu.removeAllItems()
 
@@ -207,7 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		      let device = cameras.first(where: { $0.uniqueID == id }) else { return }
 		camfeedLog("app: selected \(device.localizedName)")
 		preferredDeviceID = id
-		capture.start(device)
+		capture.start(device, force: true)
 	}
 
 	@objc private func installExtension() {

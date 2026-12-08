@@ -28,6 +28,8 @@ final class CameraStreamSource: NSObject, StreamOwner {
 	private var timer: DispatchSourceTimer?
 	private var idleBuffer: CVPixelBuffer?
 	private var framesSent = 0
+	private var showingIdle = false
+	private var idleFrames = 0
 
 	init(frames: LatestFrame) {
 		self.frames = frames
@@ -80,6 +82,8 @@ final class CameraStreamSource: NSObject, StreamOwner {
 	func startStream() throws {
 		camfeedLog("stream: a client started watching")
 		framesSent = 0
+		showingIdle = false
+		idleFrames = 0
 		let timer = DispatchSource.makeTimerSource(queue: queue)
 		timer.schedule(deadline: .now(), repeating: .milliseconds(33), leeway: .milliseconds(2))
 		timer.setEventHandler { [weak self] in
@@ -97,7 +101,23 @@ final class CameraStreamSource: NSObject, StreamOwner {
 
 	private func sendNextFrame() {
 		guard let stream else { return }
-		guard let sampleBuffer = frames.fresh(maxAge: 0.5) ?? idleSampleBuffer() else { return }
+		let arriving = frames.fresh(maxAge: 0.5)
+		// Clients cannot tell a stalled feed from a stopped one, so the log has to. A second of no
+		// frames is a stall; the first second of a viewer is the app starting the camera.
+		if arriving != nil {
+			idleFrames = 0
+			if showingIdle {
+				showingIdle = false
+				camfeedLog("stream: frames from the app are arriving again")
+			}
+		} else {
+			idleFrames += 1
+			if idleFrames == 30, !showingIdle {
+				showingIdle = true
+				camfeedLog("stream: no frames from the app for a second, showing the idle frame")
+			}
+		}
+		guard let sampleBuffer = arriving ?? idleSampleBuffer() else { return }
 		let presentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
 		let hostTime = UInt64(
 			max(0, CMTimeConvertScale(presentationTime, timescale: 1_000_000_000, method: .default).value)

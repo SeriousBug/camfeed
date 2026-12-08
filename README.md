@@ -13,7 +13,7 @@ A menu bar app captures the iPhone Continuity Camera and a CoreMediaIO camera ex
 
 Requires macOS 14 or later.
 
-The iPhone is only connected while an app is using the camera. When nothing is watching, Camfeed shows its own idle frame.
+The iPhone is only connected while an app is using the camera. When nothing is watching, Camfeed shows its own idle frame. If a preview stays on that frame while an app is using the camera, right-click the menu bar icon and choose **Restart Camfeed**.
 
 ## Development
 

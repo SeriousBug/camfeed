@@ -57,6 +57,28 @@ final class ClientWatcher {
 		queue.async { self.refreshLocked() }
 	}
 
+	/// Forgets both listeners and subscribes again, so a device that was replaced is picked up.
+	func restart() {
+		queue.async { [self] in
+			removeListener()
+			if let deviceListListener {
+				var address = CMIOObjectPropertyAddress(
+					mSelector: UInt32(kCMIOHardwarePropertyDevices),
+					mScope: UInt32(kCMIOObjectPropertyScopeGlobal),
+					mElement: UInt32(kCMIOObjectPropertyElementMain)
+				)
+				CMIOObjectRemovePropertyListenerBlock(
+					UInt32(kCMIOObjectSystemObject), &address, queue, deviceListListener
+				)
+				self.deviceListListener = nil
+			}
+			device = nil
+			hasDevice = false
+			loggedMissingDevice = false
+			start()
+		}
+	}
+
 	private func refreshLocked() {
 		guard let found = CMIODevices.device(model: CameraCapture.virtualCameraModel) else {
 			removeListener()

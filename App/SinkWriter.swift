@@ -21,38 +21,45 @@ final class SinkWriter {
 	private var pool: CVPixelBufferPool?
 	private var writtenFrames = 0
 	private var lastStartAttempt = 0.0
+	private var lastDeviceCheck = 0.0
+	private var lastFailureLog = 0.0
+	private var missingDeviceChecks = 0
+	private var droppedFrames = 0
 
 	var isRunning: Bool { queue != nil }
 
 	/// Called for every frame; keeps retrying at most once a second while the extension is absent.
 	func startIfNeeded() -> Bool {
+		if let device {
+			checkDeviceStillThere(device)
+		}
 		if isRunning { return true }
 		let now = Date.timeIntervalSinceReferenceDate
 		guard now - lastStartAttempt > 1 else { return false }
 		lastStartAttempt = now
 
 		guard let device = CMIODevices.device(model: "CamfeedInput") else {
-			camfeedLog("sink: the input device is not there yet")
+			logFailure("the input device is not there yet")
 			return false
 		}
 		let streams = CMIODevices.streams(of: device)
 		guard let stream = streams.last else {
-			camfeedLog("sink: the input device has no stream")
+			logFailure("the input device has no stream")
 			return false
 		}
 		var copiedQueue: Unmanaged<CMSimpleQueue>?
 		guard CMIOStreamCopyBufferQueue(stream, { _, _, _ in }, nil, &copiedQueue) == noErr,
 		      let copiedQueue else {
-			camfeedLog("sink: no buffer queue for the sink stream")
+			logFailure("no buffer queue for the sink stream")
 			return false
 		}
 		let status = CMIODeviceStartStream(device, stream)
 		guard status == noErr else {
-			camfeedLog("sink: starting the sink stream failed with \(status)")
+			logFailure("starting the sink stream failed with \(status)")
 			return false
 		}
 		guard let description = Self.makeFormatDescription() else {
-			camfeedLog("sink: no format description")
+			logFailure("no format description")
 			CMIODeviceStopStream(device, stream)
 			return false
 		}
@@ -61,8 +68,33 @@ final class SinkWriter {
 		self.queue = copiedQueue.takeUnretainedValue()
 		self.formatDescription = description
 		self.pool = Self.makePool()
+		missingDeviceChecks = 0
+		droppedFrames = 0
 		camfeedLog("sink: feeding the camera extension")
 		return true
+	}
+
+	/// The extension publishes a new device when it comes back, and the queue of the old one goes
+	/// nowhere without an error, so the device is looked up again now and then.
+	private func checkDeviceStillThere(_ current: CMIOObjectID) {
+		let now = Date.timeIntervalSinceReferenceDate
+		guard now - lastDeviceCheck > 1 else { return }
+		lastDeviceCheck = now
+		guard CMIODevices.device(model: "CamfeedInput") == current else {
+			missingDeviceChecks += 1
+			guard missingDeviceChecks >= 2 else { return }
+			camfeedLog("sink: the camera extension replaced or dropped its input device")
+			stop()
+			return
+		}
+		missingDeviceChecks = 0
+	}
+
+	private func logFailure(_ message: String) {
+		let now = Date.timeIntervalSinceReferenceDate
+		guard now - lastFailureLog > 10 else { return }
+		lastFailureLog = now
+		camfeedLog("sink: \(message)")
 	}
 
 	func stop() {
@@ -74,6 +106,9 @@ final class SinkWriter {
 		queue = nil
 		formatDescription = nil
 		pool = nil
+		lastDeviceCheck = 0
+		missingDeviceChecks = 0
+		droppedFrames = 0
 	}
 
 	func write(_ pixelBuffer: CVPixelBuffer) {
@@ -99,8 +134,15 @@ final class SinkWriter {
 		let retained = Unmanaged.passRetained(sampleBuffer)
 		if CMSimpleQueueEnqueue(queue, element: retained.toOpaque()) != noErr {
 			retained.release()
+			// A queue of one stays full once the extension stops taking buffers.
+			droppedFrames += 1
+			if droppedFrames >= 30 {
+				camfeedLog("sink: the camera extension stopped taking frames, reconnecting")
+				stop()
+			}
 			return
 		}
+		droppedFrames = 0
 		if writtenFrames == 0 {
 			camfeedLog("sink: first frame \(Self.width)x\(Self.height)")
 		}

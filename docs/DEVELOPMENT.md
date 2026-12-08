@@ -45,6 +45,10 @@ The iPhone is only held while something is watching: the app observes `kCMIODevi
 
 `Show Log` opens the shared container, where `camfeed.log` records extension activation, capture state and stream activity.
 
+Right-clicking the icon offers `Restart Camfeed`, which drops the capture session, the sink stream and both CoreMediaIO listeners and starts again without quitting. It is the recovery path for anything that went stale.
+
+A Continuity Camera session can report `isRunning` and deliver nothing, for good, after the phone reconnects under it, and nothing in AVFoundation reports it. So the app treats two seconds without a frame as a stall: it tears the session down, looks the camera up again (a reconnected device is a new `AVCaptureDevice` instance, never the old one) and starts over, up to 6 times with backoff of 2, 4, 8, 16, 32 and 64 seconds. After that it stops touching the camera and says so in the menu until the user picks a camera, a new viewer arrives or the camera list changes.
+
 ## How frames move
 
 The app cannot write a file the extension reads, or the other way round. The app runs as the logged-in user and the extension runs as `_cmiodalassistants`, so their containers are closed to each other: group containers are `0700`, `/private/var/db/cmiodalassistants` is `0750`, and a system extension gets the fixed `cmioextension` sandbox where a file exception entitlement is ignored.
