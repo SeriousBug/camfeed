@@ -1,15 +1,17 @@
 //
 //  AppDelegate.swift
-//  Menu bar shell: shows what is being published, lets the user pick a camera, manages the extension.
+//  Menu bar shell: shows what the camera sees, lets the user pick a camera, manages the extension.
 //
 
 import AVFoundation
 import AppKit
+import SwiftUI
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 	private let capture = CameraCapture()
 	private let watcher = ClientWatcher()
 	private let installer = ExtensionInstaller()
+	private let panel = StatusPanel()
 	private var statusItem: NSStatusItem!
 	private var cameras: [AVCaptureDevice] = []
 	private var rescanTimer: Timer?
@@ -17,6 +19,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 	private var stopWorkItem: DispatchWorkItem?
 	private var activationRetries = 0
 	private var nextActivationRetry = Date.distantPast
+	private var popoverClosedAt = Date.distantPast
+
+	private lazy var popover: NSPopover = {
+		let actions = StatusPanelActions(
+			selectCamera: { [weak self] id in self?.selectCamera(id) },
+			showLog: { [weak self] in self?.showLog() },
+			restart: { [weak self] in self?.restartEverything() },
+			openCameraPrivacy: { [weak self] in self?.openCameraPrivacy() },
+			openExtensionSettings: { [weak self] in self?.openExtensionSettings() },
+			installExtension: { [weak self] in self?.installer.install() }
+		)
+		let controller = NSHostingController(
+			rootView: StatusPanelView(panel: panel, actions: actions)
+		)
+		controller.sizingOptions = [.preferredContentSize]
+
+		let popover = NSPopover()
+		popover.behavior = .transient
+		popover.contentViewController = controller
+		popover.delegate = self
+		return popover
+	}()
 
 	func applicationDidFinishLaunching(_ notification: Notification) {
 		camfeedLog("app: launched")
@@ -34,6 +58,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		}
 		installer.onStateChange = { [weak self] in
 			self?.updateStatusIcon()
+		}
+		capture.onSessionChange = { [weak self] session in
+			self?.panel.session = session
 		}
 		watcher.onChange = { [weak self] active in
 			guard let self else { return }
@@ -75,6 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		watcher.refresh()
 		syncCaptureToViewers()
 		retryActivationIfNeeded()
+		refreshPanel()
 	}
 
 	/// Replacing the extension races the CMIO daemon: activation reports success while launchd removes
@@ -94,10 +122,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		installer.install()
 	}
 
-	/// The iPhone link is only held while something is watching, so the phone is not kept awake and
-	/// does not reconnect for nothing. The grace period rides out a client restarting its stream.
+	/// The iPhone link is only held while something is watching: a client of the camera extension, or
+	/// the popover showing the preview. The grace period rides out a client restarting its stream.
 	private func syncCaptureToViewers() {
-		if watcher.isActive {
+		capture.setFeedsExtension(watcher.isActive)
+		if watcher.isActive || popover.isShown {
 			stopWorkItem?.cancel()
 			stopWorkItem = nil
 			startPreferredCameraIfNeeded()
@@ -107,7 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		let work = DispatchWorkItem { [weak self] in
 			guard let self else { return }
 			stopWorkItem = nil
-			guard !watcher.isActive else { return }
+			guard !watcher.isActive, !popover.isShown else { return }
 			camfeedLog("capture: no viewer, releasing the camera")
 			capture.stop()
 		}
@@ -145,21 +174,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		}
 		statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Camfeed")
 		statusItem.button?.image?.isTemplate = true
+		refreshPanel()
 	}
 
-	// MARK: - Menu
+	private func refreshPanel() {
+		if panel.captureState != capture.state {
+			panel.captureState = capture.state
+		}
+		if panel.runningCameraID != capture.runningDeviceID {
+			panel.runningCameraID = capture.runningDeviceID
+		}
+		if panel.extensionState != installer.state {
+			panel.extensionState = installer.state
+		}
+		let listed = cameras.map { StatusPanel.Camera(id: $0.uniqueID, name: $0.localizedName) }
+		if panel.cameras != listed {
+			panel.cameras = listed
+		}
+	}
+
+	// MARK: - Menu bar
 
 	@objc private func statusItemClicked(_ sender: NSStatusBarButton) {
-		let menu = NSMenu()
-		if NSApp.currentEvent?.type == .rightMouseUp {
-			add(to: menu, "Restart Camfeed", #selector(restartEverything))
-			menu.addItem(.separator())
-			add(to: menu, "Show Log", #selector(showLog))
-			let quit = menu.addItem(withTitle: "Quit Camfeed", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-			quit.target = NSApp
-		} else {
-			menu.delegate = self
+		guard NSApp.currentEvent?.type == .rightMouseUp else {
+			togglePopover()
+			return
 		}
+		let menu = NSMenu()
+		add(to: menu, "Restart Camfeed", #selector(restartEverything))
+		menu.addItem(.separator())
+		add(to: menu, "Show Log", #selector(showLog))
+		let quit = menu.addItem(withTitle: "Quit Camfeed", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+		quit.target = NSApp
 		menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
 	}
 
@@ -183,80 +229,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		}
 	}
 
-	func menuNeedsUpdate(_ menu: NSMenu) {
-		menu.removeAllItems()
+	// MARK: - Popover
 
-		switch capture.state {
-		case let .running(name):
-			menu.addItem(disabled: "Publishing \(name)")
-		case .idle:
-			if cameras.isEmpty {
-				menu.addItem(disabled: "No camera found")
-			} else {
-				menu.addItem(disabled: "Waiting for an app to use the camera")
-			}
-		case .needsPermission:
-			menu.addItem(disabled: "Camera access denied")
-			menu.addItem(NSMenuItem(title: "Open Camera Privacy Settings", action: #selector(openCameraPrivacy), keyEquivalent: ""))
-		case let .failed(reason):
-			menu.addItem(disabled: "Capture failed: \(reason)")
+	private func togglePopover() {
+		if popover.isShown {
+			popover.performClose(nil)
+			return
 		}
-
-		menu.addItem(.separator())
-
-		if cameras.isEmpty {
-			menu.addItem(disabled: "No iPhone camera detected")
-		} else {
-			for device in cameras {
-				let item = NSMenuItem(title: device.localizedName, action: #selector(selectCamera(_:)), keyEquivalent: "")
-				item.target = self
-				item.representedObject = device.uniqueID
-				item.state = device.uniqueID == capture.runningDeviceID ? .on : .off
-				menu.addItem(item)
-			}
-		}
-
-		menu.addItem(.separator())
-
-		switch installer.state {
-		case .active:
-			menu.addItem(disabled: "Camera extension enabled")
-		case .installing:
-			menu.addItem(disabled: "Installing camera extension…")
-		case .needsApproval:
-			menu.addItem(disabled: "Approve Camfeed in System Settings")
-			menu.addItem(NSMenuItem(title: "Open Camera Extensions Settings", action: #selector(openExtensionSettings), keyEquivalent: ""))
-		case .willActivateAfterReboot:
-			menu.addItem(disabled: "Camera extension activates after reboot")
-		case let .failed(reason):
-			menu.addItem(disabled: "Camera extension failed: \(reason)")
-			menu.addItem(NSMenuItem(title: "Retry Camera Extension Install", action: #selector(installExtension), keyEquivalent: ""))
-		case .unknown:
-			menu.addItem(NSMenuItem(title: "Enable Camera Extension", action: #selector(installExtension), keyEquivalent: ""))
-		}
-
-		menu.addItem(NSMenuItem(title: "Show Log", action: #selector(showLog), keyEquivalent: ""))
-		menu.addItem(.separator())
-		menu.addItem(NSMenuItem(title: "Quit Camfeed", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+		// A transient popover closes on the click that would reopen it, so a click landing right after
+		// a close is taken as the close it already was.
+		guard Date().timeIntervalSince(popoverClosedAt) > 0.2 else { return }
+		guard let button = statusItem.button else { return }
+		refreshPanel()
+		resizePopoverToFit()
+		// An accessory app is not active while its icon is clicked, and a transient popover only
+		// dismisses on an outside click once its window can become key.
+		NSApplication.shared.activate(ignoringOtherApps: true)
+		popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+		button.highlight(true)
+		capture.refreshPreviewSession()
+		syncCaptureToViewers()
 	}
 
-	@objc private func selectCamera(_ sender: NSMenuItem) {
-		guard let id = sender.representedObject as? String,
-		      let device = cameras.first(where: { $0.uniqueID == id }) else { return }
+	/// The popover takes its size from the hosting controller, which has nothing measured until its view
+	/// is laid out, so the first show would otherwise open at the size of an empty view.
+	private func resizePopoverToFit() {
+		guard let view = popover.contentViewController?.view else { return }
+		let size = view.fittingSize
+		guard size.width > 0, size.height > 0 else { return }
+		popover.contentSize = size
+	}
+
+	func popoverDidClose(_ notification: Notification) {
+		popoverClosedAt = Date()
+		statusItem.button?.highlight(false)
+		syncCaptureToViewers()
+	}
+
+	private func selectCamera(_ id: String) {
+		guard let device = cameras.first(where: { $0.uniqueID == id }) else { return }
 		camfeedLog("app: selected \(device.localizedName)")
 		preferredDeviceID = id
 		capture.start(device, force: true)
 	}
 
-	@objc private func installExtension() {
-		installer.install()
-	}
-
-	@objc private func openExtensionSettings() {
+	private func openExtensionSettings() {
 		open("x-apple.systempreferences:com.apple.LoginItems-Settings.extension")
 	}
 
-	@objc private func openCameraPrivacy() {
+	private func openCameraPrivacy() {
 		open("x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")
 	}
 
@@ -269,13 +290,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 	private func open(_ urlString: String) {
 		guard let url = URL(string: urlString) else { return }
 		NSWorkspace.shared.open(url)
-	}
-}
-
-private extension NSMenu {
-	func addItem(disabled title: String) {
-		let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-		item.isEnabled = false
-		addItem(item)
 	}
 }

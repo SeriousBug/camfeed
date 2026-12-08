@@ -39,15 +39,15 @@ xcodebuild -project Camfeed.xcodeproj -scheme Camfeed -configuration Debug build
 
 ## Using it
 
-The menu bar icon shows what is being published. The camera submenu lists the cameras Camfeed can capture, Continuity Cameras first; picking one makes it the one Camfeed uses.
+Clicking the menu bar icon opens a popover: what the camera sees right now, what Camfeed is publishing, the cameras it can capture with the one in use checked, the camera extension's state, and the log and restart actions. The preview is an `AVCaptureVideoPreviewLayer` on the capture session itself, so it costs no frames of its own; the layer is re-pointed whenever the capture side builds a new session.
 
-The iPhone is only held while something is watching: the app observes `kCMIODevicePropertyDeviceIsRunningSomewhere` on "Camfeed Camera" and starts capturing when a client opens the stream, releasing the camera three seconds after the last one leaves. When no feed is arriving, clients see Camfeed's own idle frame instead of a black screen.
+The iPhone is only held while something is watching: a client of the camera extension, or the popover while it is open. The app observes `kCMIODevicePropertyDeviceIsRunningSomewhere` on "Camfeed Camera", starts capturing when a client opens the stream, and releases the camera three seconds after the last watcher goes. Frames are only cropped and scaled into the extension's sink stream while a client is watching; a preview alone does not need them. When no feed is arriving, clients see Camfeed's own idle frame instead of a black screen.
 
 `Show Log` opens the shared container, where `camfeed.log` records extension activation, capture state and stream activity.
 
 Right-clicking the icon offers `Restart Camfeed`, which drops the capture session, the sink stream and both CoreMediaIO listeners and starts again without quitting. It is the recovery path for anything that went stale.
 
-A Continuity Camera session can report `isRunning` and deliver nothing, for good, after the phone reconnects under it, and nothing in AVFoundation reports it. So the app treats two seconds without a frame as a stall: it tears the session down, looks the camera up again (a reconnected device is a new `AVCaptureDevice` instance, never the old one) and starts over, up to 6 times with backoff of 2, 4, 8, 16, 32 and 64 seconds. After that it stops touching the camera and says so in the menu until the user picks a camera, a new viewer arrives or the camera list changes.
+A Continuity Camera session can report `isRunning` and deliver nothing, for good, after the phone reconnects under it, and nothing in AVFoundation reports it. So the app treats two seconds without a frame as a stall: it tears the session down, looks the camera up again (a reconnected device is a new `AVCaptureDevice` instance, never the old one) and starts over, up to 6 times with backoff of 2, 4, 8, 16, 32 and 64 seconds. After that it stops touching the camera and says so in the popover until the user picks a camera, a new viewer arrives or the camera list changes.
 
 ## How frames move
 

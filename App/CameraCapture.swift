@@ -25,6 +25,7 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 	private var session = AVCaptureSession()
 	private var currentInput: AVCaptureDeviceInput?
 	private var currentDevice: AVCaptureDevice?
+	private var feedsExtension = true
 	private var lastFrameTime = 0.0
 	private var framesSinceStart = 0
 	private var restarts = 0
@@ -118,6 +119,40 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 	static let virtualCameraModels: Set<String> = [virtualCameraModel, "CamfeedInput"]
 
 	var runningDeviceID: String? { currentDevice?.uniqueID }
+
+	/// The menu bar preview draws from the session instead of taking frames of its own, and every
+	/// restart builds a new session, so it has to follow the one that exists now.
+	var onSessionChange: ((AVCaptureSession) -> Void)? {
+		didSet {
+			guard onSessionChange != nil else { return }
+			queue.async { [self] in publishSession() }
+		}
+	}
+
+	/// The layer only draws the session it was handed, and the popover can open long after the session
+	/// was built, so it is handed the current one again on every open.
+	func refreshPreviewSession() {
+		queue.async { [self] in publishSession() }
+	}
+
+	private func publishSession() {
+		let current = session
+		DispatchQueue.main.async { [weak self] in
+			self?.onSessionChange?(current)
+		}
+	}
+
+	/// Scaling a frame to 1920x1080 is the expensive part of a frame, and only a client of the camera
+	/// extension needs it. The popover's preview alone does not.
+	func setFeedsExtension(_ on: Bool) {
+		queue.async { [self] in
+			guard feedsExtension != on else { return }
+			feedsExtension = on
+			if !on {
+				sink.stop()
+			}
+		}
+	}
 
 	/// True once the user has granted camera access, which they may do after the app asked.
 	var hasCameraPermission: Bool {
@@ -254,6 +289,7 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 		}
 		removeObservers()
 		session = AVCaptureSession()
+		publishSession()
 		currentInput = nil
 		currentDevice = nil
 		sink.stop()
@@ -316,7 +352,7 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 		guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 		lastFrameTime = Date.timeIntervalSinceReferenceDate
 		framesSinceStart += 1
-		guard sink.startIfNeeded() else { return }
+		guard feedsExtension, sink.startIfNeeded() else { return }
 		sink.write(pixelBuffer)
 	}
 }
